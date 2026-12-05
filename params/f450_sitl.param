@@ -1,0 +1,8 @@
+# Frame: Quad X
+FRAME_CLASS 1
+FRAME_TYPE 1
+
+# Basic F450 flight limits
+ANGLE_MAX 3000
+MOT_THST_HOVER 0.42
+RTL_ALT 1500

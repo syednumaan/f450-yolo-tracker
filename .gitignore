@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.pt
+*.onnx
+rosbag2_*/
+.vscode/
