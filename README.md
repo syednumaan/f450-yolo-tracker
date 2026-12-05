@@ -1,13 +1,17 @@
-# F450 Autonomous YOLO Target Tracker
 
-Closed-loop visual servoing and autonomous target tracking on a custom 1.30 kg F450 quadcopter using **ROS 2 Jazzy**, **Gazebo Harmonic**, **ArduPilot SITL**, **MAVROS**, and **Ultralytics YOLO26n**.
 
-## Roadmap
-- [x] **Phase 1 — Onboard Camera & ROS 2 Bridge:** Mount forward-facing RGB camera on F450 and stream via `ros_gz_bridge`.
-- [ ] **Phase 2 — Moving Target World:** Add a moving target with a repeatable test trajectory in `worlds/f450_tracking.sdf`.
-- [x] **Phase 3 — YOLO26n Perception Node:** Detect target in real time and compute pixel & area tracking errors.
-- [x] **Phase 4 — Closed-Loop PID Controller & Failsafe:** Publish MAVROS velocity setpoints with lost-target hover protection.
-- [x] **Phase 5 — Benchmarking & Metrics:** Record flights in `rosbag2` and plot P vs. PID tracking RMSE, latency, and settling time.
+
+# F450 Autonomous Target Tracker (YOLO26n + ROS 2 Jazzy + Gazebo Harmonic + ArduPilot SITL)
+
+Autonomous vision-based person-tracking quadcopter pipeline built on **Ubuntu 24.04**, **ROS 2 Jazzy**, **Gazebo Harmonic**, **ArduPilot SITL**, **MAVROS**, and **Ultralytics YOLO26n**.
+
+## System Architecture
+
+1. **Simulation & Target World (`worlds/f450_tracking.sdf`, `models/`)**: Gazebo Harmonic simulation featuring the F450 quadcopter with a forward-facing RGB camera and a walking target moving along a loop path.
+2. **Sensor & MAVLink Bridge (`scripts/start_stack.sh`, `ros_gz_bridge`, `mavros`)**: Bridges Gazebo camera frames (`/f450/camera/image`) into ROS 2 Jazzy and connects ArduPilot SITL (`UDP 14551`) with MAVROS (`/mavros/setpoint_raw/local`).
+3. **Perception (`scripts/yolo_perception.py`)**: Runs Ultralytics `YOLO26n` (~30–40 FPS on CPU), computes horizontal pixel error and bounding-box area against a target standoff area (`18,000 px²`), and publishes `/f450/target_error`.
+4. **Closed-Loop Controller & Search FSM (`scripts/pid_tracker.py`)**: Generates `PositionTarget.FRAME_BODY_NED` velocity and yaw-rate commands (`--mode p` or `--mode pid`) with a 3-state recovery finite state machine (`TRACKING` → `SEARCHING` yaw sweep at `0.45 rad/s` in the last-seen direction after `0.5 s` lost → `HOVER` failsafe after `12.0 s`).
+5. **Benchmarking (`benchmarks/analyze_benchmark.py`)**: Parses `rosbag2` recordings (`rosbag2_p_mode` vs. `rosbag2_pid_mode`) to compute lateral RMSE, peak lateral error, standoff area RMSE, target lock rate, and comparison plots.
 
 ## Benchmarking & Results (P vs. PID)
 
@@ -20,6 +24,62 @@ Recorded 45-second tracking runs (`rosbag2_p_mode` and `rosbag2_pid_mode`) in Ga
 | Standoff Area RMSE (px²) | 11581 | 12571 | — |
 | Target Lock Rate (%) | 49.8% | 32.9% | — |
 
-On this benchmark lap, the P-only baseline achieved lower lateral and standoff error and a higher lock rate than the PID configuration (`kp=0.0040, ki=0.0002, kd=0.0008` for yaw; `kp=0.00010, ki=0.00001, kd=0.00003` for forward speed), highlighting sensitivity to D-term noise/lag and target re-acquisition dynamics during sharp path turns.
+On this benchmark lap, the P-only baseline (`kp=0.0045` yaw, `kp=0.00012` forward) achieved lower lateral/standoff error and higher target lock rate than the PID configuration (`kp=0.0040, ki=0.0002, kd=0.0008` yaw; `kp=0.00010, ki=0.00001, kd=0.00003` forward), highlighting sensitivity to derivative/integral phase lag and target re-acquisition dynamics during cornering.
 
 ![P vs PID Comparison](benchmarks/p_vs_pid_comparison.png)
+
+## Mistakes Encountered & Fixes
+
+* **NumPy 2.x vs. ROS 2 Jazzy `cv_bridge` Crash:** Installing packages in `~/venv-yolo` pulled NumPy 2.x and newer OpenCV wheels, causing `cv_bridge` compatibility issues. Pinned compatible versions (`pip install "numpy<2" "opencv-python<4.12"`) to restore 30–40 FPS perception.
+* **Drone Failing to Lift Off or Auto-Disarming:** Starting `pid_tracker.py` before takeoff caused its 20 Hz zero-velocity setpoints to override `takeoff 4` in `GUIDED` mode, and lingering background processes occasionally held simulation state. Fixed by taking off to `4 m` before launching `pid_tracker.py` and clearing stale processes with `pkill -9 -f pid_tracker.py` (`gz sim` / `arducopter` when resetting).
+* **Hard Hover Stop on Target Loss:** Immediately zeroing velocities when the target left the camera frame caused the drone to freeze instead of searching. Replaced with a 3-state recovery FSM (`TRACKING` → `SEARCHING` → `HOVER`).
+* **Terminal Sprawl & Bag Path/Name Collisions:** Running nodes separately across terminals was error-prone, running `ros2 bag record` from `~` placed bags outside `benchmarks/`, and re-recording failed when a bag folder already existed. Consolidated the stack into `scripts/start_stack.sh`, passed `--out=127.0.0.1:14551` to SITL, and removed existing bag folders before re-recording.
+
+## Commands Used
+
+```bash
+# 1. Fix ~/venv-yolo NumPy / OpenCV compatibility & run perception
+source ~/venv-yolo/bin/activate
+pip install "numpy<2" "opencv-python<4.12"
+source /opt/ros/jazzy/setup.bash
+python3 ~/f450-yolo-tracker/scripts/yolo_perception.py
+
+# 2. Run stack launcher & ArduPilot SITL
+~/f450-yolo-tracker/scripts/start_stack.sh
+
+source ~/venv-ardupilot/bin/activate
+~/ardupilot/Tools/autotest/sim_vehicle.py -v ArduCopter -f gazebo-iris --model JSON \
+  --out=127.0.0.1:14551 \
+  --add-param-file=$HOME/f450-yolo-tracker/params/f450_sitl.param --map --console
+
+# 3. Take off in MAVProxy (after EKF3 IMU0 is using GPS), then start tracker
+# mode guided
+# arm throttle
+# takeoff 4
+source /opt/ros/jazzy/setup.bash
+python3 ~/f450-yolo-tracker/scripts/pid_tracker.py --mode pid
+
+# 4. Clear old bags, record 45s P and PID runs, and run analysis
+cd ~/f450-yolo-tracker/benchmarks
+rm -rf ~/rosbag2_p_mode ~/rosbag2_pid_mode rosbag2_p_mode rosbag2_pid_mode p_vs_pid_comparison.png
+pkill -f pid_tracker.py || true
+
+source /opt/ros/jazzy/setup.bash
+python3 ~/f450-yolo-tracker/scripts/pid_tracker.py --mode p &
+timeout -s INT 45 ros2 bag record -o rosbag2_p_mode --topics /f450/target_error /mavros/setpoint_raw/local
+
+pkill -f pid_tracker.py || true
+python3 ~/f450-yolo-tracker/scripts/pid_tracker.py --mode pid &
+timeout -s INT 45 ros2 bag record -o rosbag2_pid_mode --topics /f450/target_error /mavros/setpoint_raw/local
+
+pkill -f pid_tracker.py || true
+source /opt/ros/jazzy/setup.bash
+source ~/venv-yolo/bin/activate
+python3 ~/f450-yolo-tracker/benchmarks/analyze_benchmark.py
+
+# 5. Commit & push to GitHub
+cd ~/f450-yolo-tracker
+git status
+git add README.md scripts/ benchmarks/analyze_benchmark.py benchmarks/p_vs_pid_comparison.png
+git commit -m "Document F450 YOLO26n tracker architecture, commands, mistakes, and P vs PID benchmark"
+git push
