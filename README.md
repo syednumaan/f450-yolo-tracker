@@ -5,6 +5,6 @@ Closed-loop visual servoing and autonomous target tracking on a custom 1.30 kg F
 ## Roadmap
 - [x] **Phase 1 — Onboard Camera & ROS 2 Bridge:** Mount forward-facing RGB camera on F450 and stream via `ros_gz_bridge`.
 - [ ] **Phase 2 — Moving Target World:** Add a moving target with a repeatable test trajectory in `worlds/f450_tracking.sdf`.
-- [ ] **Phase 3 — YOLO26n Perception Node:** Detect target in real time and compute pixel & area tracking errors.
+- [x] **Phase 3 — YOLO26n Perception Node:** Detect target in real time and compute pixel & area tracking errors.
 - [ ] **Phase 4 — Closed-Loop PID Controller & Failsafe:** Publish MAVROS velocity setpoints with lost-target hover protection.
 - [ ] **Phase 5 — Benchmarking & Metrics:** Record flights in `rosbag2` and plot P vs. PID tracking RMSE, latency, and settling time.
