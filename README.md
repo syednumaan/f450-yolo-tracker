@@ -87,3 +87,50 @@ git status
 git add README.md scripts/ benchmarks/analyze_benchmark.py benchmarks/p_vs_pid_comparison.png
 git commit -m "Document F450 YOLO26n tracker architecture, commands, mistakes, and P vs PID benchmark"
 git push
+
+
+
+## 3D RGB-D Metric Perception & Standoff Control
+
+To eliminate target-pose sensitivity, quadcopter pitch coupling, and non-linear $1/Z^2$ scaling from 2D bounding-box area heuristics, the perception and control stack uses an **RGB-D sensor pipeline** that outputs metric 3D target coordinates in the drone's body frame (`f450/base_link`).
+
+### Perception Pipeline
+1. **Gazebo Harmonic RGB-D Sensor (`models/f450/model.sdf`):**
+   - Upgraded `front_camera` to `type="rgbd_camera"` (`640×480` at `30 Hz`, `0.2 m – 15.0 m` depth range, `0.26 rad` downward mount pitch).
+   - Publishes pixel-aligned RGB frames, metric depth maps (`32FC1`), and camera intrinsics under `/f450/camera/*`.
+2. **ROS 2 Jazzy Topic Bridge (`scripts/start_stack.sh`):**
+   - Bridges `/f450/camera/image`, `/f450/camera/depth_image`, and `/f450/camera/camera_info` into ROS 2 via `ros_gz_bridge`.
+3. **Synchronized 3D Back-Projection (`scripts/yolo_perception.py`):**
+   - Pairs RGB and depth frames using `message_filters.ApproximateTimeSynchronizer` (`50 ms` slop).
+   - Runs **YOLO26n** (`classes=[0]`, `conf=0.4`) on the RGB stream and samples the **median depth** within a central `30%` inner patch of the bounding box (filtering out `NaN` and out-of-range pixels to reject background bleed).
+   - Back-projects the bounding-box center $(u, v)$ and median depth $Z_{\text{opt}}$ into 3D optical coordinates using live `CameraInfo` intrinsics ($f_x, f_y, c_x, c_y$):
+     $$X_{\text{opt}} = \frac{(u - c_x) Z_{\text{opt}}}{f_x}, \quad Y_{\text{opt}} = \frac{(v - c_y) Z_{\text{opt}}}{f_y}$$
+   - Rotates by the `0.26 rad` downward camera tilt into `f450/base_link` Forward-Left-Up (FLU) coordinates and publishes `geometry_msgs/msg/PointStamped` on `/f450/target_3d`.
+4. **3D Metric Standoff & Bearing Controller (`scripts/pid_tracker.py`):**
+   - Subscribes to `/f450/target_3d` and regulates forward velocity against a true metric standoff (`3.0 m`) and yaw rate against horizontal bearing:
+     $$e_{\text{dist}} = X_{\text{body}} - 3.0\text{ m}, \quad e_{\text{yaw}} = \text{atan2}(Y_{\text{body}}, X_{\text{body}})$$
+   - Includes integral anti-windup clamping and a first-order low-pass filter on the derivative term.
+
+### Key ROS 2 Perception & Control Topics
+
+| Topic | Message Type | Description |
+| :--- | :--- | :--- |
+| `/f450/camera/image` | `sensor_msgs/msg/Image` | `640×480` RGB stream from Gazebo `rgbd_camera` |
+| `/f450/camera/depth_image` | `sensor_msgs/msg/Image` | Pixel-aligned `32FC1` depth map in meters |
+| `/f450/camera/camera_info` | `sensor_msgs/msg/CameraInfo` | Pinhole calibration matrix ($f_x, f_y, c_x, c_y$) |
+| `/f450/target_3d` | `geometry_msgs/msg/PointStamped` | Target `(X, Y, Z)` position in `f450/base_link` meters (`X = -1.0` when lost) |
+| `/mavros/setpoint_raw/local` | `mavros_msgs/msg/PositionTarget` | Body-frame velocity (`vx`) and `yaw_rate` commands (`20 Hz`) |
+
+### Running the 3D Metric Tracker
+
+```bash
+# Terminal 1: ArduPilot SITL
+source ~/venv-ardupilot/bin/activate
+~/ardupilot/Tools/autotest/sim_vehicle.py -v ArduCopter -f gazebo-iris --model JSON --out=127.0.0.1:14551 --add-param-file=$HOME/f450-yolo-tracker/params/f450_sitl.param --map --console
+
+# Terminal 2: Gazebo Harmonic + ROS 2 RGB-D Bridge + MAVROS + YOLO26n 3D Perception
+~/f450-yolo-tracker/scripts/start_stack.sh
+
+# Terminal 3: 3D Metric PID Tracker (after takeoff to 4 m in GUIDED mode)
+source /opt/ros/jazzy/setup.bash
+python3 ~/f450-yolo-tracker/scripts/pid_tracker.py --mode pid --standoff 3.0
