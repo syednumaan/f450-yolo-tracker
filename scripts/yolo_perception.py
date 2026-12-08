@@ -72,7 +72,7 @@ class YoloPerceptionNode(Node):
 
         error_msg = Point(x=0.0, y=0.0, z=-1.0)
         target_3d = PointStamped()
-        target_3d.header.stamp = rgb_msg.header.stamp
+        target_3d.header.stamp = self.get_clock().now().to_msg()
         target_3d.header.frame_id = 'f450/base_link'
         target_3d.point = Point(x=-1.0, y=0.0, z=0.0)
 
